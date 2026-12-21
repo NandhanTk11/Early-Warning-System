@@ -1,10 +1,10 @@
 try:
-    from .estimate import RBCGEstimator
+    from .estimator import RBCGEstimator
     from .features import RBCGFeatureExtractor
     from .signal_proc import RBCGSignalProcessor
     from .tracker import KLTTracker
 except ImportError:
-    from estimate import RBCGEstimator
+    from estimator import RBCGEstimator
     from features import RBCGFeatureExtractor
     from signal_proc import RBCGSignalProcessor
     from tracker import KLTTracker

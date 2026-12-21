@@ -5,11 +5,9 @@ import sys
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 os.environ["GLOG_minloglevel"] = "3"
 
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-RPPG_DIR = os.path.join(PROJECT_ROOT, "rppg")
-for path in (PROJECT_ROOT, RPPG_DIR):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 import argparse
 import time
@@ -18,12 +16,12 @@ import cv2
 import numpy as np
 from sklearn.cluster import KMeans
 
-from filtering import SignalFilter
-from preprocessing import Preprocessor
-from rbcg.estimate import RBCGEstimator
-from rbcg.features import RBCGFeatureExtractor
-from rbcg.signal_proc import RBCGSignalProcessor
-from rbcg.tracker import KLTTracker
+from src.engines.rbcg.estimator import RBCGEstimator
+from src.engines.rbcg.features import RBCGFeatureExtractor
+from src.engines.rbcg.signal_proc import RBCGSignalProcessor
+from src.engines.rbcg.tracker import KLTTracker
+from src.engines.rppg.filtering import SignalFilter
+from src.engines.rppg.preprocessing import Preprocessor
 
 
 def find_ubfc_subjects(dataset_path):
@@ -371,27 +369,59 @@ def main():
     source.add_argument("--dataset", type=str, help="Path to UBFC-rPPG root folder.")
     source.add_argument("--load-features", type=str, help="Path to cached `.npz` feature file.")
 
-    parser.add_argument("--cache-features", type=str, default="rbcg_features_cache.npz",
-                        help="Where to save extracted RPD features (skipped when using --load-features).")
-    parser.add_argument("--output", type=str, default="rbcg/rbcg_kmeans.npz",
-                        help="Output path for trained k-means `.npz` model.")
+    parser.add_argument(
+        "--cache-features",
+        type=str,
+        default="data/cache/rbcg_features_cache.npz",
+        help="Where to save extracted RPD features (skipped when using --load-features).",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default="weights/rbcg_kmeans.npz",
+        help="Output path for trained k-means `.npz` model.",
+    )
     parser.add_argument("--window", type=float, default=30.0, help="Sliding window length in seconds.")
     parser.add_argument("--min-window", type=float, default=15.0, help="Minimum window length in seconds.")
     parser.add_argument("--step", type=float, default=1.0, help="Window step size in seconds.")
     parser.add_argument("--min-hz", type=float, default=0.75)
     parser.add_argument("--max-hz", type=float, default=2.5)
     parser.add_argument("--n-bins", type=int, default=53)
-    parser.add_argument("--k-values", type=int, nargs="+", default=[15, 25, 40, 60, 80, 100],
-                        help="Candidate cluster counts (K) to sweep.")
-    parser.add_argument("--top-k", type=int, default=1, help="Nearest centroids used at prediction (1 = paper).")
-    parser.add_argument("--agg", choices=("median", "mean"), default="median",
-                        help="How to aggregate training BPMs inside each cluster.")
-    parser.add_argument("--val-fraction", type=float, default=0.20,
-                        help="Fraction of subjects held out for validation.")
-    parser.add_argument("--valid-only", action="store_true",
-                        help="Train only on windows that passed the mechanical rbcg_valid gate.")
-    parser.add_argument("--refit-all", action="store_true",
-                        help="After picking best K on validation split, refit on all subjects before saving.")
+    parser.add_argument(
+        "--k-values",
+        type=int,
+        nargs="+",
+        default=[15, 25, 40, 60, 80, 100],
+        help="Candidate cluster counts (K) to sweep.",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=1,
+        help="Nearest centroids used at prediction (1 = paper).",
+    )
+    parser.add_argument(
+        "--agg",
+        choices=("median", "mean"),
+        default="median",
+        help="How to aggregate training BPMs inside each cluster.",
+    )
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.20,
+        help="Fraction of subjects held out for validation.",
+    )
+    parser.add_argument(
+        "--valid-only",
+        action="store_true",
+        help="Train only on windows that passed the mechanical rbcg_valid gate.",
+    )
+    parser.add_argument(
+        "--refit-all",
+        action="store_true",
+        help="After picking best K on validation split, refit on all subjects before saving.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -462,7 +492,10 @@ def main():
 
     if val_subjects:
         fft_mae, fft_rmse, fft_r = compute_metrics(fft_val, y_val)
-        print(f"Baseline (Training-Free FFT on Val) -> MAE: {fft_mae:.2f} BPM | RMSE: {fft_rmse:.2f} BPM | r: {fft_r:.3f}\n")
+        print(
+            f"Baseline (Training-Free FFT on Val) -> "
+            f"MAE: {fft_mae:.2f} BPM | RMSE: {fft_rmse:.2f} BPM | r: {fft_r:.3f}\n"
+        )
         print(f"{'K':>5} | {'Train MAE':>10} | {'Val MAE':>9} | {'Val RMSE':>9} | {'Val r':>7}")
         print("-" * 52)
     else:
@@ -497,6 +530,10 @@ def main():
         best_model = fit_kmeans_clusters(
             rpds, gt_bpms, n_clusters=best_k, agg=args.agg, seed=args.seed
         )
+
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
 
     centroids, cluster_hrs, cluster_stds, cluster_counts = best_model
     RBCGEstimator.save_model(

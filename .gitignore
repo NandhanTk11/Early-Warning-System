@@ -1,19 +1,53 @@
-# Python Environments
+# Python & Virtual Environments
 __pycache__/
 *.py[cod]
+*$py.class
+.pytest_cache/
 venv/
+.venv/
 env/
 
-# Datasets and Media
+# Datasets, Offline Feature Caches & Raw Media
+data/
 *.avi
 *.mp4
-*.png
+*.mkv
+*.npz
 ground_truth.txt
+gtdump.xmp
 
 # PURE Dataset (subject-scenario folders and ground truth JSONs)
 [0-9][0-9]-[0-9][0-9]/
 [0-9][0-9]-[0-9][0-9].json
 
-# Documents & Research Papers
-*.pdf
+# Model Weights & Edge Binaries
+weights/*
+*.pt
+*.onnx
+*.engine
+*.trt
+*.pkl
+# Uncomment the line below if you want the tiny (~20 KB) deployed rBCG model tracked in Git:
+# !weights/rbcg_kmeans.npz
 
+# Loose Images & Documents (still allows report/README figures in docs/ and results/)
+*.png
+*.jpg
+*.jpeg
+*.pdf
+!docs/**/*.png
+!results/**/*.png
+
+# Runtime Logs & Environment Secrets
+*.log
+.env
+
+# Frontend Dashboard (Phase 2)
+dashboard/node_modules/
+dashboard/.next/
+
+# IDE & OS Artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

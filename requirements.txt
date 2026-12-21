@@ -3,3 +3,4 @@ numpy<2
 scipy
 PyWavelets
 mediapipe==0.10.21
+scikit-learn

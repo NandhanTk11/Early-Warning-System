@@ -6,13 +6,7 @@ from scipy.signal import butter, detrend, sosfiltfilt
 class SignalFilter:
     """
     Signal conditioning stage for the rPPG pipeline:
-    Linear Detrending -> DWT (db4) Soft-Thresholding -> Cached SOS Bandpass (0.75–2.5 Hz).
-
-    Features:
-    - Numerically stable Second-Order Sections (SOS) zero-phase filtering.
-    - Cached SOS coefficients that rebuild only when effective FPS drifts beyond tolerance.
-    - Dynamic wavelet depth clamping and short-buffer guards (no warm-up crashes).
-    - Fast NumPy MAD noise estimator (avoids SciPy validation overhead at 30 Hz).
+    Linear Detrending -> Optional High-Frequency DWT Guard -> Cached SOS Bandpass (0.75–2.5 Hz).
     """
 
     def __init__(
@@ -24,6 +18,7 @@ class SignalFilter:
         wavelet="db4",
         level=4,
         fs_tolerance=0.5,
+        use_dwt=False,
     ):
         self.low_hz = float(low_hz)
         self.high_hz = float(high_hz)
@@ -31,6 +26,7 @@ class SignalFilter:
         self.wavelet = str(wavelet)
         self.level = int(level)
         self.fs_tolerance = float(fs_tolerance)
+        self.use_dwt = bool(use_dwt)
 
         self._wavelet_obj = pywt.Wavelet(self.wavelet)
         self._cached_fs = None
@@ -47,7 +43,6 @@ class SignalFilter:
         fs = float(fs)
         nyquist = 0.5 * fs
 
-        # Guard against Nyquist violations if capture FPS drops severely
         if nyquist <= self.high_hz * 1.05 or self.low_hz <= 0.0:
             return False
 
@@ -55,15 +50,14 @@ class SignalFilter:
             wn = [self.low_hz / nyquist, self.high_hz / nyquist]
             self._sos = butter(N=self.order, Wn=wn, btype="bandpass", output="sos")
             self._cached_fs = fs
-            # Upper bound on SciPy sosfiltfilt default padlen: 3 * (2 * n_sections + 1)
             self._min_filter_len = 3 * (2 * self._sos.shape[0] + 1) + 1
 
         return True
 
     def dwt_denoise(self, signal, wavelet=None, level=None):
         """
-        Applies Discrete Wavelet Transform (DWT) with Donoho-Johnstone universal
-        VisuShrink soft thresholding using fast NumPy MAD noise estimation.
+        Applies DWT VisuShrink soft thresholding ONLY to out-of-band high-frequency
+        detail levels (D1/D2 above ~3.75 Hz at 30 FPS), preserving cardiac bands D3/D4.
         """
         x = np.asarray(signal, dtype=np.float64)
         n = x.size
@@ -81,7 +75,6 @@ class SignalFilter:
 
         coeffs = pywt.wavedec(x, w_obj, level=eff_level)
 
-        # Fast NumPy MAD on finest-scale detail coefficients (coeffs[-1])
         d1 = coeffs[-1]
         mad = np.median(np.abs(d1 - np.median(d1)))
         sigma = mad / 0.6745
@@ -91,8 +84,10 @@ class SignalFilter:
 
         threshold = sigma * np.sqrt(2.0 * np.log(n))
 
-        denoised_coeffs = [coeffs[0]]
-        for detail in coeffs[1:]:
+        # Preserve A_L and cardiac-band details; only threshold finest 2 detail levels (D2, D1)
+        protect_upto = max(1, len(coeffs) - 2)
+        denoised_coeffs = list(coeffs[:protect_upto])
+        for detail in coeffs[protect_upto:]:
             denoised_coeffs.append(pywt.threshold(detail, value=threshold, mode="soft"))
 
         reconstructed = pywt.waverec(denoised_coeffs, w_obj)
@@ -123,7 +118,7 @@ class SignalFilter:
     def process(self, signal, fs=None):
         """
         Full conditioning pipeline for a causal sliding window:
-        Linear Detrend -> DWT Denoising -> Narrow SOS Bandpass (0.75–2.5 Hz).
+        Linear Detrend -> Optional HF DWT Denoising -> Narrow SOS Bandpass (0.75–2.5 Hz).
         """
         x = np.asarray(signal, dtype=np.float64)
         if x.ndim != 1 or not np.all(np.isfinite(x)):
@@ -135,13 +130,10 @@ class SignalFilter:
         if x.size < self._min_filter_len:
             return None
 
-        # 1. Strip slow illumination/exposure ramps before wavelet decomposition
-        detrended = detrend(x, type="linear")
+        conditioned = detrend(x, type="linear")
+        if self.use_dwt:
+            conditioned = self.dwt_denoise(conditioned)
+            if conditioned is None:
+                return None
 
-        # 2. DWT VisuShrink denoising (preserves broadband noise floor in D1 for accurate MAD)
-        denoised = self.dwt_denoise(detrended)
-        if denoised is None:
-            return None
-
-        # 3. Single zero-phase SOS bandpass pass over cardiac band (45–150 BPM)
-        return self.bandpass(denoised, fs=fs, remove_trend=False)
+        return self.bandpass(conditioned, fs=fs, remove_trend=False)

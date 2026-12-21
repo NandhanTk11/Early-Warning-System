@@ -4,7 +4,6 @@ import numpy as np
 
 
 # MediaPipe 468-point Face Mesh anatomical skin patches (clockwise, non-intersecting)
-# Forehead stays above eyebrows and below hairline; cheeks stay on malar tissue (avoiding eyes/mouth/beard)
 FOREHEAD_LANDMARKS = (67, 109, 10, 338, 297, 299, 337, 151, 108, 69)
 LEFT_CHEEK_LANDMARKS = (117, 118, 119, 100, 36, 205, 187, 123, 116)
 RIGHT_CHEEK_LANDMARKS = (346, 347, 348, 329, 266, 425, 411, 352, 345)
@@ -13,15 +12,7 @@ RIGHT_CHEEK_LANDMARKS = (346, 347, 348, 329, 266, 425, 411, 352, 345)
 class Preprocessor:
     """
     MediaPipe Face Mesh ROI extractor with per-patch YCbCr skin masking and
-    zero-concatenation green-channel spatial averaging.
-
-    Features:
-    - Multi-face patient tracking (closest-to-previous / largest-on-init) with
-      automatic re-lock after real movement (no permanent bounding-box deadlock).
-    - Immediate None output on face loss or full occlusion (no stale background reads).
-    - Independent per-patch occlusion dropping (forehead, left cheek, right cheek).
-    - Cropped-ROI YCbCr skin segmentation (avoids full-frame color conversion).
-    - Motion and missed-frame telemetry flags for downstream gating.
+    zero-concatenation RGB / green-channel spatial averaging.
     """
 
     def __init__(
@@ -62,19 +53,16 @@ class Preprocessor:
             min_tracking_confidence=float(min_tracking_confidence),
         )
 
-        # Tracking state
         self._prev_centroid = None
         self._jump_counter = 0
         self.missed_frames = 0
 
     def reset(self):
-        """Resets patient lock and tracking counters."""
         self._prev_centroid = None
         self._jump_counter = 0
         self.missed_frames = 0
 
     def close(self):
-        """Releases MediaPipe resources."""
         if self._face_mesh is not None:
             self._face_mesh.close()
             self._face_mesh = None
@@ -82,6 +70,7 @@ class Preprocessor:
     def _empty_result(self, high_motion=False, motion_px=0.0):
         return {
             "green_mean": None,
+            "rgb_mean": None,
             "valid_pixels": 0,
             "active_patches": [],
             "missed_frames": self.missed_frames,
@@ -93,7 +82,6 @@ class Preprocessor:
 
     @staticmethod
     def _face_bounds(landmarks, frame_w, frame_h):
-        """Computes pixel bbox, centroid, and area for a detected face mesh."""
         xs = [lm.x for lm in landmarks.landmark]
         ys = [lm.y for lm in landmarks.landmark]
 
@@ -108,11 +96,6 @@ class Preprocessor:
         return (x1, y1, x2, y2), (cx, cy), area
 
     def _select_patient_face(self, multi_face_landmarks, frame_w, frame_h):
-        """
-        Selects the primary patient face instead of blindly taking index 0:
-        - Initial lock: chooses the largest face in frame.
-        - Tracked state: chooses the face closest to the previous centroid.
-        """
         candidates = []
         for face_lms in multi_face_landmarks:
             bbox, centroid, area = self._face_bounds(face_lms, frame_w, frame_h)
@@ -129,8 +112,8 @@ class Preprocessor:
 
     def _extract_patch_stats(self, frame, landmarks, indices, frame_w, frame_h):
         """
-        Extracts green-channel sum and valid skin pixel count for a single facial patch.
-        Converts only the tight bounding crop to YCrCb and avoids array concatenation.
+        Extracts RGB channel sums (R, G, B order) and valid skin pixel count for one patch.
+        Converts only the tight bounding crop to YCrCb.
         """
         pts = np.empty((len(indices), 2), dtype=np.int32)
         for i, idx in enumerate(indices):
@@ -144,20 +127,18 @@ class Preprocessor:
         y2 = min(frame_h, int(pts[:, 1].max()) + 1)
 
         if (x2 - x1) < 4 or (y2 - y1) < 4:
-            return 0.0, 0, pts
+            return None, 0, pts
 
         roi_bgr = frame[y1:y2, x1:x2]
 
-        # Rasterize polygon strictly within the small patch crop
         local_pts = pts - np.array([x1, y1], dtype=np.int32)
         poly_mask = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
         cv2.fillPoly(poly_mask, [local_pts], 1)
 
         poly_area = int(np.count_nonzero(poly_mask))
         if poly_area < self.min_patch_pixels:
-            return 0.0, 0, pts
+            return None, 0, pts
 
-        # OpenCV YCrCb channel order: [0]=Y, [1]=Cr, [2]=Cb
         roi_ycrcb = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb)
         cr = roi_ycrcb[:, :, 1]
         cb = roi_ycrcb[:, :, 2]
@@ -172,21 +153,23 @@ class Preprocessor:
 
         valid_count = int(np.count_nonzero(skin_mask))
         if valid_count < self.min_patch_pixels or (valid_count / poly_area) < self.min_skin_ratio:
-            return 0.0, 0, pts
+            return None, 0, pts
 
-        green_sum = float(roi_bgr[:, :, 1][skin_mask].sum(dtype=np.float64))
-        return green_sum, valid_count, pts
+        # roi_bgr[skin_mask] is (N_valid, 3) in BGR order -> flip to RGB
+        bgr_sum = roi_bgr[skin_mask].sum(axis=0, dtype=np.float64)
+        rgb_sum = bgr_sum[::-1]
+        return rgb_sum, valid_count, pts
 
     def extract_green_trace(self, frame):
         """
         Detects the primary patient face, masks valid skin pixels across forehead and
-        cheeks, and computes the spatial green-channel mean without array concatenation.
+        cheeks, and computes spatial RGB and green-channel means.
 
         Returns
         -------
         dict
-            Keys: `green_mean`, `valid_pixels`, `active_patches`, `missed_frames`,
-            `motion_px`, `high_motion`, `bbox`, `polygons`.
+            Keys: `green_mean`, `rgb_mean`, `valid_pixels`, `active_patches`,
+            `missed_frames`, `motion_px`, `high_motion`, `bbox`, `polygons`.
         """
         if frame is None or frame.size == 0:
             self.missed_frames += 1
@@ -194,12 +177,10 @@ class Preprocessor:
 
         frame_h, frame_w = frame.shape[:2]
 
-        # MediaPipe expects contiguous RGB; marking non-writeable avoids an internal copy
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         rgb_frame.flags.writeable = False
         results = self._face_mesh.process(rgb_frame)
 
-        # --- No face detected: never read stale coordinates ---
         if not results.multi_face_landmarks:
             self.missed_frames += 1
             if self.missed_frames >= self.max_missed_frames:
@@ -211,7 +192,6 @@ class Preprocessor:
             results.multi_face_landmarks, frame_w, frame_h
         )
 
-        # --- Motion tracking & re-lock gate (prevents both glitch spikes and permanent lock) ---
         motion_px = 0.0
         if self._prev_centroid is not None:
             dx = centroid[0] - self._prev_centroid[0]
@@ -223,7 +203,6 @@ class Preprocessor:
                 if self._jump_counter < self.relock_frames:
                     self.missed_frames += 1
                     return self._empty_result(high_motion=True, motion_px=motion_px)
-                # Shifted position persisted: re-lock cleanly to the new head location
                 self._jump_counter = 0
             else:
                 self._jump_counter = 0
@@ -231,18 +210,17 @@ class Preprocessor:
         self._prev_centroid = centroid
         high_motion = motion_px > self.motion_threshold_px
 
-        # --- Independent per-patch skin filtering & zero-copy green accumulation ---
-        total_green_sum = 0.0
+        total_rgb_sum = np.zeros(3, dtype=np.float64)
         total_valid_pixels = 0
         active_patches = []
         polygons = {}
 
         for name, indices in self._patch_defs.items():
-            g_sum, count, pts = self._extract_patch_stats(
+            rgb_sum, count, pts = self._extract_patch_stats(
                 frame, face_lms, indices, frame_w, frame_h
             )
-            if count > 0:
-                total_green_sum += g_sum
+            if count > 0 and rgb_sum is not None:
+                total_rgb_sum += rgb_sum
                 total_valid_pixels += count
                 active_patches.append(name)
                 polygons[name] = pts
@@ -251,6 +229,7 @@ class Preprocessor:
             self.missed_frames += 1
             return {
                 "green_mean": None,
+                "rgb_mean": None,
                 "valid_pixels": 0,
                 "active_patches": [],
                 "missed_frames": self.missed_frames,
@@ -261,8 +240,10 @@ class Preprocessor:
             }
 
         self.missed_frames = 0
+        rgb_mean = total_rgb_sum / total_valid_pixels
         return {
-            "green_mean": float(total_green_sum / total_valid_pixels),
+            "green_mean": float(rgb_mean[1]),
+            "rgb_mean": (float(rgb_mean[0]), float(rgb_mean[1]), float(rgb_mean[2])),
             "valid_pixels": total_valid_pixels,
             "active_patches": active_patches,
             "missed_frames": 0,

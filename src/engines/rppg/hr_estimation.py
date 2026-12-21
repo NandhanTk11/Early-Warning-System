@@ -9,9 +9,9 @@ class HREstimator:
     Computes in one pass per update:
     - Frequency-domain HR via Hann-windowed real FFT (rfft) over [min_hz, max_hz].
     - Time-domain HR via median Inter-Beat Interval (IBI) on z-scored peaks.
-    - Harmonic-inclusive Signal Quality metrics (SPR, SNR in dB, normalized SNR,
+    - Fundamental-band Signal Quality metrics (SPR, SNR in dB, normalized SNR,
       Peak Stability, composite SQ_k).
-    - Quality-weighted fused HR observation (z_k) and rBCG fallback trigger flag.
+    - Agreement-gated fused HR observation (z_k) and rBCG fallback trigger flag.
     """
 
     def __init__(
@@ -25,6 +25,7 @@ class HREstimator:
         snr_norm_scale=2.5,
         snr_fallback_db=0.0,
         max_snr_linear=100.0,
+        max_domain_disagreement_bpm=12.0,
     ):
         self.fps = float(fps)
         self.min_hz = float(min_hz)
@@ -38,8 +39,8 @@ class HREstimator:
         self.snr_norm_scale = float(snr_norm_scale)
         self.snr_fallback_db = float(snr_fallback_db)
         self.max_snr_linear = float(max_snr_linear)
+        self.max_domain_disagreement_bpm = float(max_domain_disagreement_bpm)
 
-        # Cache Hann window for constant sliding-window lengths
         self._hann_len = 0
         self._hann_window = None
 
@@ -62,12 +63,15 @@ class HREstimator:
             "needs_fallback": True,
         }
 
-    @staticmethod
-    def weighted_fusion(hr_time, hr_freq, sq_time, sq_freq):
+    def weighted_fusion(self, hr_time, hr_freq, sq_time, sq_freq):
         if hr_time is None:
             return hr_freq
         if hr_freq is None:
             return hr_time
+
+        # Never blend two conflicting peaks (e.g., missed time-domain beats) into a fake midpoint
+        if abs(hr_time - hr_freq) > self.max_domain_disagreement_bpm:
+            return hr_freq
 
         total_sq = sq_time + sq_freq
         if total_sq <= 1e-12:
@@ -76,22 +80,7 @@ class HREstimator:
         return ((sq_time * hr_time) + (sq_freq * hr_freq)) / total_sq
 
     def estimate(self, signal, fs=None):
-        """
-        Estimates fused HR, signal quality components, and dB SNR in a single pass.
-
-        Parameters
-        ----------
-        signal : array-like
-            Bandpass-filtered 1D rPPG waveform.
-        fs : float or None
-            Effective sampling rate in Hz (defaults to self.fps).
-
-        Returns
-        -------
-        dict
-            Keys: `hr_fused`, `hr_time`, `hr_freq`, `sq_time`, `sq_freq`,
-            `sq_k`, `spr`, `snr_db`, `needs_fallback`.
-        """
+        """Estimates fused HR, signal quality components, and dB SNR in a single pass."""
         if signal is None:
             return self._empty_result()
 
@@ -104,13 +93,12 @@ class HREstimator:
         if not np.isfinite(eff_fs) or eff_fs <= 2.0 * self.max_hz:
             return self._empty_result()
 
-        # Mean-center once for both spectral and time-domain analysis
         x_centered = x - np.mean(x)
         std = float(np.std(x_centered))
         if std <= 1e-12:
             return self._empty_result()
 
-        # --- 1. Frequency-Domain Estimation & Spectral Quality (Single Real FFT) ---
+        # --- 1. Frequency-Domain Estimation & Fundamental-Band Spectral Quality ---
         n_fft = max(self.n_padded, 1 << (n - 1).bit_length())
         windowed = x_centered * self._get_hann_window(n)
 
@@ -131,12 +119,9 @@ class HREstimator:
         peak_freq = float(valid_freqs[peak_idx])
         hr_freq = peak_freq * 60.0
 
-        # Include fundamental peak (+/- snr_half_width_hz) AND its 2nd harmonic
+        # Fundamental peak (+/- snr_half_width_hz) only: prevents <75 BPM artifacts
+        # from absorbing true 110–150 BPM pulses as a "2nd harmonic"
         signal_mask = np.abs(valid_freqs - peak_freq) <= self.snr_half_width_hz
-        harmonic_freq = 2.0 * peak_freq
-        if harmonic_freq <= self.max_hz:
-            signal_mask |= np.abs(valid_freqs - harmonic_freq) <= self.snr_half_width_hz
-
         signal_power = float(np.sum(power[signal_mask]))
         noise_power = max(0.0, total_power - signal_power)
 
@@ -150,7 +135,7 @@ class HREstimator:
         norm_snr = float(min(snr_linear / self.snr_norm_scale, 1.0))
         sq_freq = 0.5 * (spr + norm_snr)
 
-        # --- 2. Time-Domain Estimation & Peak Stability (Single Peak Pass) ---
+        # --- 2. Time-Domain Estimation & Peak Stability ---
         norm_signal = x_centered / std
         min_distance = max(1, int(eff_fs / self.max_hz))
         peaks, _ = find_peaks(
@@ -177,10 +162,13 @@ class HREstimator:
             elif hr_time is not None:
                 ps = 0.5
 
+        if hr_time is not None and abs(hr_time - hr_freq) > self.max_domain_disagreement_bpm:
+            ps = max(0.2, 0.5 * ps)
+
         sq_time = ps
         sq_k = float(np.clip((0.3 * spr) + (0.4 * norm_snr) + (0.3 * ps), 0.1, 1.0))
 
-        # --- 3. Quality-Weighted Fusion & Fallback Flag ---
+        # --- 3. Agreement-Gated Fusion & Fallback Flag ---
         hr_fused = self.weighted_fusion(hr_time, hr_freq, sq_time, sq_freq)
         needs_fallback = snr_db < self.snr_fallback_db
 

@@ -1,0 +1,52 @@
+source:
+  input: 0                  # Webcam index (0) or video file path
+  fps: 30.0
+  width: 640
+  height: 480
+
+rppg:
+  method: "pos"             # "pos" (RGB Plane-Orthogonal-to-Skin) or "green"
+  pos_window_seconds: 1.6
+  window_seconds: 10.0
+  min_window_seconds: 5.0
+  min_samples: 128
+  max_gap_seconds: 0.5
+  dsp_stride: 5
+  low_hz: 0.75
+  high_hz: 2.5
+  rakf:
+    q_per_sec: 2.5
+    r0: 12.0
+    beta: 6.5
+    alpha: 0.3
+
+rbcg:
+  mode: "kmeans"            # "kmeans" or "fft"
+  model_path: "weights/rbcg_kmeans.npz"
+  top_k: 1                  # Verified winner on 8-subject UBFC test
+  window_seconds: 30.0
+  min_window_seconds: 15.0
+  estimate_interval: 1.0
+  min_hz: 0.75
+  max_hz: 2.5
+  n_bins: 53
+  fallback_to_fft: true
+
+arbitrator:
+  rppg_degrade_snr_db: 0.0
+  rppg_recover_snr_db: 1.5
+  rppg_degrade_sqi: 0.25
+  rppg_recover_sqi: 0.35
+  rbcg_enter_snr_db: -1.0   # Calibrated floor (rejects noisy windows like subject11)
+  rbcg_exit_snr_db: -1.5
+  degrade_dwell_s: 2.0
+  recover_dwell_s: 2.5
+  recover_from_hold_dwell_s: 1.5
+  rbcg_drop_dwell_s: 1.0
+  rbcg_recover_from_hold_s: 1.0
+  hold_max_s: 10.0
+  blend_seconds: 1.5
+
+telemetry:
+  show_overlay: true
+  window_title: "PatientWatch - Multimodal (rPPG + rBCG)"
