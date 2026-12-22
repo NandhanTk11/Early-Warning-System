@@ -32,6 +32,16 @@ rbcg:
   n_bins: 53
   fallback_to_fft: true
 
+respiration:
+  width_ratio: 1.15
+  shift_threshold: 0.20
+  aggregation: median     # median or trimmed_mean (10% per tail)
+  max_motion: 2.2         # pixels per 200 ms at 120 x 80
+  min_texture: 10.0       # Laplacian variance
+  min_purity: 0.35
+  min_rms: 0.01           # filtered pixels per 200 ms
+  debug: false
+
 arbitrator:
   rppg_degrade_snr_db: 0.0
   rppg_recover_snr_db: 1.5

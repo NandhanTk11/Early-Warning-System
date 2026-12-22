@@ -5,6 +5,7 @@ import time
 import cv2
 
 from src.engines.rbcg.engine import RBCGEngine
+from src.engines.respiration.engine import RespirationEngine
 from src.engines.rppg.engine import RPPGEngine
 from src.engines.rppg.preprocessing import Preprocessor
 from src.fusion.arbitrator import ModalityArbitrator
@@ -40,6 +41,7 @@ class PatientWatchOrchestrator:
         arb_cfg = self.cfg["arbitrator"]
 
         self.preprocessor = Preprocessor()
+        self.respiration = RespirationEngine(**self.cfg.get("respiration", {}))
         self.rppg_engine = RPPGEngine(
             fps=fps,
             method=rppg_cfg.get("method", "pos"),
@@ -114,6 +116,7 @@ class PatientWatchOrchestrator:
                 # 2. Parallel optical (rPPG) and mechanical (rBCG) inference
                 rppg_out = self.rppg_engine.update(roi_info, now, cam_fps=cam_fps)
                 rbcg_out = self.rbcg_engine.update(frame, roi_info["bbox"], now)
+                rr = self.respiration.update(frame, roi_info["bbox"], now)
 
                 if sim_optical_fault:
                     arb_rppg_in = dict(rppg_out)
@@ -129,8 +132,10 @@ class PatientWatchOrchestrator:
                 if not show_overlay and (now - last_print_ts) >= 1.0:
                     last_print_ts = now
                     hr_s = f"{arb_out['hr_fused']:.1f}" if arb_out["hr_fused"] is not None else "--"
+                    rate = "--" if rr["rr_brpm"] is None else f"{rr['rr_brpm']:.1f}"
                     print(
-                        f"t={now:6.1f}s | {arb_out['state']:<13} | Fused: {hr_s:>5} BPM | "
+                        f"t={now:6.1f}s | RR {rate} BrPM {rr['state']}/{rr['status']} | "
+                        f"{arb_out['state']:<13} | Fused: {hr_s:>5} BPM | "
                         f"rPPG SNR: {arb_out['rppg_snr_db']:+5.1f} dB | "
                         f"rBCG SNR: {arb_out['rbcg_snr_db']:+5.1f} dB"
                     )
@@ -145,6 +150,8 @@ class PatientWatchOrchestrator:
                         cam_fps,
                         sim_fault=sim_optical_fault,
                         rbcg_mode=self.rbcg_mode,
+                        rr=rr,
+                        rr_debug=self.respiration.debug,
                     )
                     cv2.imshow(window_title, frame)
 
@@ -161,6 +168,7 @@ class PatientWatchOrchestrator:
                         print(f"Switched rBCG mode -> {self.rbcg_mode}")
                     elif key == ord("r"):
                         self.preprocessor.reset()
+                        self.respiration.reset()
                         self.rppg_engine.reset()
                         if hasattr(self.rbcg_engine, "reset"):
                             self.rbcg_engine.reset()

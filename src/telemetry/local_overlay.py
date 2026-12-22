@@ -1,4 +1,5 @@
 import cv2
+import numpy as np
 
 from src.fusion.arbitrator import ModalityArbitrator
 
@@ -11,6 +12,34 @@ STATE_COLORS = {
 }
 
 
+def draw_respiration(frame, rr, debug):
+    h, w = frame.shape[:2]
+    color = {"VALID": (130, 240, 110), "HOLD": (40, 190, 255),
+             "INVALID": (100, 110, 255)}.get(rr["state"], (255, 220, 120))
+    if rr["bbox"] is not None:
+        x1, y1, x2, y2 = rr["bbox"]
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1)
+    rate = "--" if rr["rr_brpm"] is None else f"{rr['rr_brpm']:.1f}"
+    label = f"RR {rate} BrPM  {rr['state']}"
+    if rr["status"] != rr["state"]:
+        label += "  " + rr["status"]
+    if rr["status"] == "STALE":
+        label += " / " + rr["reason"]
+    if rr["state"] == "HOLD":
+        label += f"  {rr['age_s']:.1f}s old"
+    cv2.rectangle(frame, (0, h - 34), (w, h), (22, 22, 22), -1)
+    cv2.putText(frame, label, (10, h - 11), cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 1, cv2.LINE_AA)
+    wave = rr["waveform"]
+    if debug and wave is not None and h >= 290:
+        # Right-aligned, fixed 30-second time axis. Amplitude auto-scales.
+        cv2.rectangle(frame, (0, h - 108), (w, h - 35), (22, 22, 22), -1)
+        x = w - 10 - np.arange(len(wave))[::-1] * (w - 20) / 150
+        y = h - 62 - 23 * wave / max(np.max(np.abs(wave)), 0.01)
+        cv2.polylines(frame, [np.column_stack((x, y)).astype(np.int32)], False, color, 1, cv2.LINE_AA)
+        cv2.putText(frame, f"Filtered flow | last estimate | purity {rr['purity']:.2f}",
+                    (10, h - 92), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1)
+
+
 def draw_multimodal_hud(
     frame,
     roi_info,
@@ -20,9 +49,13 @@ def draw_multimodal_hud(
     cam_fps,
     sim_fault=False,
     rbcg_mode="kmeans",
+    rr=None,
+    rr_debug=False,
 ):
     """Renders ROI overlays, active arbitration state, fused HR, and dual-modality telemetry."""
     _, w = frame.shape[:2]
+    if rr is not None:
+        draw_respiration(frame, rr, rr_debug)
 
     if roi_info is not None:
         for pts in roi_info["polygons"].values():

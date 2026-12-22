@@ -15,7 +15,7 @@ PatientWatch is an edge-native physiological Early Warning System (EWS) designed
 | **Multimodal Hysteresis Arbitrator** | **Implemented** | 4-state FSM (`WARMUP`, `RPPG_PRIMARY`, `RBCG_FALLBACK`, `HOLD_INVALID`), dual-threshold dwell timers, `1.5 s` cross-fade, `-1.0 dB` rBCG SNR floor |
 | **Unified Workstation Pipeline & HUD** | **Implemented** | Single-pass MediaPipe execution (`~64–71 FPS` on CPU), YAML config (`configs/default.yaml`), OpenCV live HUD, synthetic fault toggle |
 | **Offline Training & Fusion Benchmarks** | **Implemented** | Feature caching, subject-wise K-Means trainer, rBCG test suite, normal & optical-dropout fusion benchmarks |
-| **Respiration Engine (`Respiration`)** | *Planned* | Farnebäck dense optical flow over thoracic ROI (`0.15–0.4 Hz`) |
+| **Respiration Engine** | Experimental | Locked chest ROI, Farnebäck vertical flow, 0.1–0.6 Hz bandpass and FFT |
 | **Behavioral Agitation (`Agitation`)** | *Planned* | MOG2 background subtraction + pose joint velocity + facial contraction metrics + Random Forest RASS scorer |
 | **Bed-Zone Gating & Edge Deployment** | *Planned* | YOLOv8-Nano patient isolation, multi-threaded workers, FastAPI/WebSocket server, Next.js/uPlot dashboard, Jetson Nano (GStreamer/TensorRT) |
 
@@ -26,7 +26,7 @@ PatientWatch is an edge-native physiological Early Warning System (EWS) designed
 - **Optical Cardiac Engine (`rPPG` — Implemented):** MediaPipe Face Mesh extracts forehead and malar cheek skin masks in YCrCb space and computes spatial RGB means. A **Plane-Orthogonal-to-Skin (POS)** overlap-add projection ($L = 1.6\text{ s}$, with configurable single green-channel fallback) removes illumination drift and specular reflection before linear detrending, zero-phase 4th-order SOS Butterworth bandpass filtering ($0.75\text{–}2.5\text{ Hz}$), optional high-frequency `db4` DWT denoising, agreement-gated dual-domain HR estimation (fundamental-band FFT + IBI median with SNR/SQI scoring), and a Residual-Based Adaptive Kalman Filter (RAKF).
 - **Mechanical Cardiac Fallback (`rBCG` — Implemented):** Runs continuously in parallel on the shared face bounding box using GFTT corner detection and sparse KLT vertical velocity tracking over a 30 s sliding window (15 s minimum warm-up). Applies bandpass filtering, PCA periodicity selection, 53-bin Relative Power Density (RPD) extraction, and nearest-centroid Euclidean matching against a 34-subject UBFC-rPPG $k$-means model (`K=40`, median-aggregated, `top_k=1`), with automatic training-free FFT fallback.
 - **Hysteresis Multimodal Arbitrator (`Fusion` — Implemented):** Quality-gated 4-state controller that prioritizes `RPPG_PRIMARY`, transitions to `RBCG_FALLBACK` only after sustained optical degradation (`2.0 s` dwell) when mechanical `SNR >= -1.0 dB`, returns to rPPG above a higher recovery margin (`SNR >= +1.5 dB`, `SQI >= 0.35` for `2.5 s`) to prevent ping-ponging, and enters a safe `HOLD_INVALID` state (caching only verified clean readings for up to `10 s`) whenever both modalities fail.
-- **Mask-Resilient Respiration (`Respiration` — Planned):** Farnebäck dense optical flow over the thoracic ROI ($0.15\text{–}0.4\text{ Hz}$) to track breathing independently of facial occlusions.
+- **Respiration** uses the shared face box to locate the chest and measures vertical motion independently of cardiac arbitration.
 - **Behavioral Agitation Scoring (`Agitation` — Planned):** Combines MOG2 background subtraction, skeletal joint velocities, and facial contraction metrics via a Scikit-learn Random Forest classifier to output continuous Richmond Agitation-Sedation Scale (RASS) scores.
 - **Privacy-by-Design Edge Execution:** Raw video frames reside strictly in volatile RAM buffers and are discarded immediately after 1D physiological extraction—zero disk writes, zero raw video export.
 
@@ -74,9 +74,12 @@ patientwatch/
 │   │   │   ├── estimator.py       # [Implemented] Euclidean nearest-centroid matching & FFT fallback
 │   │   │   └── engine.py          # [Implemented] Stateful RBCGEngine managing tracking & windowed inference
 │   │   │
-│   │   ├── respiration/           # [Planned] Thoracic kinematic engine
-│   │   │   ├── optical_flow.py    # [Planned] Dense optical flow over torso ROI
-│   │   │   └── rr_estimation.py   # [Planned] Bandpass filtering & breathing rate calculation
+│   │   ├── respiration/
+│   │   │   ├── engine.py          # Sampling, quality gates and reading expiry
+│   │   │   ├── roi.py             # Chest box anchoring
+│   │   │   ├── optical_flow.py    # Dense vertical flow and texture
+│   │   │   ├── signal_proc.py     # Resampling and filtering
+│   │   │   └── estimator.py       # FFT and spectral purity
 │   │   │
 │   │   └── agitation/             # [Planned] Behavioral & sedation scoring engine
 │   │       ├── motion_features.py # [Planned] Background subtraction, joint velocity & facial metrics
@@ -129,13 +132,14 @@ patientwatch/
 
 ## Pipeline Data Flow
 
-### Current Implemented Flow (Phase 1 — Multimodal Cardiac)
+### Current cardiac and respiratory data flow
 
 ```text
 Webcam / Video File (OpenCVSource)
    │
    ▼
 [Shared Vision]     Preprocessor (MediaPipe Face Mesh + YCrCb Forehead/Cheek Skin Masking)
+   ├──► [Respiration]   Face box → locked chest crop → vertical flow → filtered RR → local telemetry directly
    │
    ├──► [rPPG Engine]   RGB Mean ─► POS Projection (1.6 s) ─► SOS Bandpass (0.75–2.5 Hz) ─► FFT/IBI + SNR/SQI ─► RAKF
    │
@@ -225,6 +229,34 @@ python main.py --source "data/ubfc_test/subject15/vid.avi" --no-display
 - `q` — Quit cleanly
 
 ---
+
+### Respiratory webcam demo
+
+Sit facing a steady camera at 0.6–1.5 m with your face and upper chest visible.
+Use a frontal or angled view. Check that the rectangle below the chin covers
+clothing with visible texture. Overhead views are outside this prototype's scope.
+
+```powershell
+.\.venv\Scripts\python.exe main.py --rr-debug
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_respiration.py -v
+```
+
+The normal HUD shows breaths/min and state. Debug mode adds a right-aligned,
+auto-scaled plot of the last filtered velocity window and prints sample timings
+in ms, excluding drawing and logging. Each engine call returns `latency_ms`.
+Press **r** to reset all channels and **q** to exit.
+
+The 120 × 80 crop stays fixed until the smoothed face position or size changes
+by 20% of the anchored face dimension. A relock clears the signal history.
+After 20 s of usable data, the engine estimates RR about once a second over up
+to 30 s. It interpolates between valid samples at most 2 s apart and requires
+at least 80% coverage of the 5 Hz grid. Longer gaps restart warm-up.
+
+`HOLD` displays an old estimate for at most 12 s from acceptance. `INVALID`
+suppresses the number. `STALE` marks expiry and `reason` retains the cause.
+Missing motion cannot establish apnea. The thresholds in `configs/default.yaml`
+are provisional. Compare `median` and `trimmed_mean` on the same recording
+before tuning. Synthetic tests do not establish accuracy on people.
 
 ### 2. Train the rBCG K-Means Cluster Model (`scripts/train_rbcg_clusters.py`)
 

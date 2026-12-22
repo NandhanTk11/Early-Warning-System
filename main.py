@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--source", type=str, default=None, help="Override webcam index or video file path.")
     parser.add_argument("--rbcg-mode", type=str, choices=["kmeans", "fft"], default=None)
     parser.add_argument("--no-display", action="store_true", help="Disable OpenCV GUI window.")
+    parser.add_argument("--rr-debug", action="store_true", help="Log respiratory samples and plot filtered flow.")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -31,6 +32,8 @@ def main():
     if args.no_display:
         cfg["telemetry"]["show_overlay"] = False
 
+    if args.rr_debug:
+        cfg.setdefault("respiration", {})["debug"] = True
     orchestrator = PatientWatchOrchestrator(cfg)
     orchestrator.run()
 
