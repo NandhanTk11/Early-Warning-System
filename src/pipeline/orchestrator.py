@@ -11,10 +11,11 @@ from src.engines.rppg.preprocessing import Preprocessor
 from src.fusion.arbitrator import ModalityArbitrator
 from src.ingestion.opencv_source import OpenCVSource
 from src.telemetry.local_overlay import draw_multimodal_hud
+from src.vision.pose_tracker import PoseTracker
 
 
 class PatientWatchOrchestrator:
-    """Connects ingestion, shared MediaPipe ROI, rPPG + rBCG engines, arbitrator, and overlay."""
+    """Connects ingestion, shared MediaPipe ROI/Pose, rPPG, rBCG, Respiration, arbitrator, and overlay."""
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -28,10 +29,13 @@ class PatientWatchOrchestrator:
         )
 
         self.preprocessor = None
+        self.pose_tracker = None
+        self.respiration = None
         self.rppg_engine = None
         self.rbcg_engine = None
         self.arbitrator = None
         self.rbcg_mode = cfg["rbcg"]["mode"]
+        self.rr_roi_source = "pose"
         self.model_path = None
 
     def _build_engines(self, fps):
@@ -41,7 +45,6 @@ class PatientWatchOrchestrator:
         arb_cfg = self.cfg["arbitrator"]
 
         self.preprocessor = Preprocessor()
-        self.respiration = RespirationEngine(**self.cfg.get("respiration", {}))
         self.rppg_engine = RPPGEngine(
             fps=fps,
             method=rppg_cfg.get("method", "pos"),
@@ -79,6 +82,20 @@ class PatientWatchOrchestrator:
 
         self.arbitrator = ModalityArbitrator(**arb_cfg)
 
+        rr_cfg = dict(self.cfg.get("respiration", {}))
+        self.rr_roi_source = rr_cfg.pop("roi_source", "pose")
+        self.respiration = RespirationEngine(**rr_cfg)
+
+        vis_cfg = self.cfg.get("vision", {})
+        if self.rr_roi_source == "pose":
+            self.pose_tracker = PoseTracker(
+                model_complexity=vis_cfg.get("pose_model_complexity", 0),
+                visibility_thresh=vis_cfg.get("pose_visibility_thresh", 0.5),
+                sample_hz=vis_cfg.get("pose_sample_hz", self.respiration.fs),
+            )
+        else:
+            self.pose_tracker = None
+
     def run(self):
         self.source.open()
         self._build_engines(self.source.fps)
@@ -93,7 +110,8 @@ class PatientWatchOrchestrator:
 
         print(
             f"PatientWatch started | source={self.source.source} | "
-            f"rBCG={self.rbcg_mode} (top_k={self.cfg['rbcg']['top_k']})"
+            f"rBCG={self.rbcg_mode} (top_k={self.cfg['rbcg']['top_k']}) | "
+            f"RR_ROI={self.rr_roi_source}"
         )
         print("Controls: [f] Sim rPPG fault | [m] Toggle rBCG KMeans/FFT | [r] Reset | [q] Quit")
 
@@ -113,10 +131,21 @@ class PatientWatchOrchestrator:
                 # 1. Single shared MediaPipe facial ROI pass
                 roi_info = self.preprocessor.extract_green_trace(frame)
 
-                # 2. Parallel optical (rPPG) and mechanical (rBCG) inference
+                # 2. Parallel optical (rPPG), mechanical (rBCG), and respiratory inference
                 rppg_out = self.rppg_engine.update(roi_info, now, cam_fps=cam_fps)
                 rbcg_out = self.rbcg_engine.update(frame, roi_info["bbox"], now)
-                rr = self.respiration.update(frame, roi_info["bbox"], now)
+
+                if self.pose_tracker is not None:
+                    pose_out = self.pose_tracker.update(frame, now)
+                    rr = self.respiration.update(
+                        frame,
+                        None,
+                        now,
+                        chest_box=pose_out["chest_bbox"],
+                    )
+                else:
+                    pose_out = None
+                    rr = self.respiration.update(frame, roi_info["bbox"], now)
 
                 if sim_optical_fault:
                     arb_rppg_in = dict(rppg_out)
@@ -152,6 +181,7 @@ class PatientWatchOrchestrator:
                         rbcg_mode=self.rbcg_mode,
                         rr=rr,
                         rr_debug=self.respiration.debug,
+                        pose_out=pose_out,
                     )
                     cv2.imshow(window_title, frame)
 
@@ -168,6 +198,8 @@ class PatientWatchOrchestrator:
                         print(f"Switched rBCG mode -> {self.rbcg_mode}")
                     elif key == ord("r"):
                         self.preprocessor.reset()
+                        if self.pose_tracker is not None:
+                            self.pose_tracker.reset()
                         self.respiration.reset()
                         self.rppg_engine.reset()
                         if hasattr(self.rbcg_engine, "reset"):
@@ -178,5 +210,7 @@ class PatientWatchOrchestrator:
             self.source.release()
             if self.preprocessor is not None:
                 self.preprocessor.close()
+            if self.pose_tracker is not None:
+                self.pose_tracker.close()
             if show_overlay:
                 cv2.destroyAllWindows()

@@ -32,14 +32,20 @@ rbcg:
   n_bins: 53
   fallback_to_fft: true
 
+vision:
+  pose_model_complexity: 0     # 0 = Lite (keeps CPU/Jetson Nano fast at 5 Hz)
+  pose_visibility_thresh: 0.5
+  pose_sample_hz: 5.0          # Match respiration sampling rate
+
 respiration:
+  roi_source: pose             # "pose" (mask-resilient) or "face" (legacy below-chin)
   width_ratio: 1.15
   shift_threshold: 0.20
-  aggregation: median     # median or trimmed_mean (10% per tail)
-  max_motion: 2.2         # pixels per 200 ms at 120 x 80
-  min_texture: 10.0       # Laplacian variance
+  aggregation: median          # median or trimmed_mean (10% per tail)
+  max_motion: 2.2              # pixels per 200 ms at 120 x 80
+  min_texture: 10.0            # lower to ~5.0 if blurred plain shirts flag LOW_TEXTURE
   min_purity: 0.35
-  min_rms: 0.01           # filtered pixels per 200 ms
+  min_rms: 0.01                # filtered pixels per 200 ms
   debug: false
 
 arbitrator:

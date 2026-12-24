@@ -12,32 +12,65 @@ STATE_COLORS = {
 }
 
 
-def draw_respiration(frame, rr, debug):
+def draw_respiration(frame, rr, debug, pose_out=None):
     h, w = frame.shape[:2]
-    color = {"VALID": (130, 240, 110), "HOLD": (40, 190, 255),
-             "INVALID": (100, 110, 255)}.get(rr["state"], (255, 220, 120))
+    color = {
+        "VALID": (130, 240, 110),
+        "HOLD": (40, 190, 255),
+        "INVALID": (100, 110, 255),
+    }.get(rr["state"], (255, 220, 120))
+
     if rr["bbox"] is not None:
         x1, y1, x2, y2 = rr["bbox"]
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 1)
+
+    if debug and pose_out is not None and pose_out.get("joints"):
+        joints = pose_out["joints"]
+        l_sh = joints.get("left_shoulder")
+        r_sh = joints.get("right_shoulder")
+        if l_sh is not None:
+            cv2.circle(frame, (int(round(l_sh[0])), int(round(l_sh[1]))), 4, (255, 220, 0), -1)
+        if r_sh is not None:
+            cv2.circle(frame, (int(round(r_sh[0])), int(round(r_sh[1]))), 4, (255, 220, 0), -1)
+        if l_sh is not None and r_sh is not None:
+            cv2.line(
+                frame,
+                (int(round(l_sh[0])), int(round(l_sh[1]))),
+                (int(round(r_sh[0])), int(round(r_sh[1]))),
+                (255, 220, 0),
+                1,
+                cv2.LINE_AA,
+            )
+
     rate = "--" if rr["rr_brpm"] is None else f"{rr['rr_brpm']:.1f}"
-    label = f"RR {rate} BrPM  {rr['state']}"
+    src_tag = "POSE" if pose_out is not None else "FACE"
+    label = f"RR [{src_tag}] {rate} BrPM  {rr['state']}"
     if rr["status"] != rr["state"]:
         label += "  " + rr["status"]
     if rr["status"] == "STALE":
         label += " / " + rr["reason"]
-    if rr["state"] == "HOLD":
+    if rr["state"] == "HOLD" and rr["age_s"] is not None:
         label += f"  {rr['age_s']:.1f}s old"
+
     cv2.rectangle(frame, (0, h - 34), (w, h), (22, 22, 22), -1)
     cv2.putText(frame, label, (10, h - 11), cv2.FONT_HERSHEY_SIMPLEX, 0.52, color, 1, cv2.LINE_AA)
+
     wave = rr["waveform"]
-    if debug and wave is not None and h >= 290:
+    if debug and wave is not None and len(wave) >= 2 and h >= 290:
         # Right-aligned, fixed 30-second time axis. Amplitude auto-scales.
         cv2.rectangle(frame, (0, h - 108), (w, h - 35), (22, 22, 22), -1)
         x = w - 10 - np.arange(len(wave))[::-1] * (w - 20) / 150
         y = h - 62 - 23 * wave / max(np.max(np.abs(wave)), 0.01)
         cv2.polylines(frame, [np.column_stack((x, y)).astype(np.int32)], False, color, 1, cv2.LINE_AA)
-        cv2.putText(frame, f"Filtered flow | last estimate | purity {rr['purity']:.2f}",
-                    (10, h - 92), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1)
+        cv2.putText(
+            frame,
+            f"Filtered flow | last estimate | purity {rr['purity']:.2f}",
+            (10, h - 92),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            color,
+            1,
+        )
 
 
 def draw_multimodal_hud(
@@ -51,11 +84,12 @@ def draw_multimodal_hud(
     rbcg_mode="kmeans",
     rr=None,
     rr_debug=False,
+    pose_out=None,
 ):
     """Renders ROI overlays, active arbitration state, fused HR, and dual-modality telemetry."""
     _, w = frame.shape[:2]
     if rr is not None:
-        draw_respiration(frame, rr, rr_debug)
+        draw_respiration(frame, rr, rr_debug, pose_out=pose_out)
 
     if roi_info is not None:
         for pts in roi_info["polygons"].values():
